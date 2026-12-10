@@ -1,6 +1,6 @@
 {
   "name": "notes",
-  "version": "0.6.11",
+  "version": "0.6.12",
   "private": false,
   "description": "A minimal, self-hostable private note workspace.",
   "license": "MIT",
@@ -67,6 +67,6 @@
     "body-parser": "2.4.0",
     "@hono/node-server": "2.1.11",
     "hono": "4.13.19",
-    "minimatch": "11.0.9"
+    "minimatch": "11.0.10"
   }
 }

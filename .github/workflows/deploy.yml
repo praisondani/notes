@@ -23,7 +23,7 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         if: inputs.release_tag != ''
         with:
-          node-version: 22.23.4
+          node-version: 22.24.0
           cache: npm
       - run: npm ci
         if: inputs.release_tag != ''

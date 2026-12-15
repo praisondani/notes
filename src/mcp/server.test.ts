@@ -138,6 +138,73 @@ describe("MCP server", () => {
     await server.close();
   });
 
+  it("exposes the five handoff tools and keeps read-only checks from marking items read", async () => {
+    const writable = await connectServer(false);
+    const tools = await writable.client.listTools();
+    const expectedTools = ["post_handoff", "check_handoffs", "get_handoff_thread", "update_handoff", "list_handoffs"];
+    expect(tools.tools.map((tool) => tool.name)).toEqual(expect.arrayContaining(expectedTools));
+
+    const created = await writable.client.callTool({
+      name: "post_handoff",
+      arguments: {
+        from: "grok-bot",
+        to: "codex",
+        repo: "praisondani/FieldRobin",
+        subject: "Review login fix",
+        body: "Please review the callback handling.",
+      },
+    });
+    const handoff = JSON.parse(String(created.content[0]?.type === "text" ? created.content[0].text : "{}")) as { id: string; project: string };
+    expect(created.isError).not.toBe(true);
+    expect(handoff.project).toBe("fieldrobin");
+    await writable.client.close();
+    await writable.server.close();
+
+    const { client, server } = await connectServer(true);
+    const listed = await client.callTool({
+      name: "check_handoffs",
+      arguments: { agent: "codex", mark_read: true },
+    });
+    const payload = JSON.parse(String(listed.content[0]?.type === "text" ? listed.content[0].text : "{}")) as {
+      inbox: Array<{ id: string; unread: boolean }>;
+      read_state_updated: boolean;
+      notice?: string;
+    };
+    const thread = await client.callTool({
+      name: "get_handoff_thread",
+      arguments: { id: handoff.id, agent: "codex" },
+    });
+
+    expect(listed.isError).not.toBe(true);
+    expect(payload.inbox.find((item) => item.id === handoff.id)?.unread).toBe(true);
+    expect(payload.read_state_updated).toBe(false);
+    expect(payload.notice).toMatch(/not updated/i);
+    expect(thread.isError).not.toBe(true);
+
+    const denied = await client.callTool({ name: "update_handoff", arguments: { id: handoff.id, agent: "codex", action: "claim" } });
+    expect(denied.isError).toBe(true);
+    expect(JSON.stringify(denied)).toContain("notes:write");
+    await client.close();
+    await server.close();
+
+    const writableAgain = await connectServer(false);
+    const markedThread = await writableAgain.client.callTool({
+      name: "get_handoff_thread",
+      arguments: { id: handoff.id, agent: "codex" },
+    });
+    const markedPayload = JSON.parse(String(markedThread.content[0]?.type === "text" ? markedThread.content[0].text : "{}")) as {
+      read_state_updated: boolean;
+    };
+    const afterRead = await writableAgain.client.callTool({ name: "check_handoffs", arguments: { agent: "codex" } });
+    const afterReadPayload = JSON.parse(String(afterRead.content[0]?.type === "text" ? afterRead.content[0].text : "{}")) as {
+      unread_count: number;
+    };
+    expect(markedPayload.read_state_updated).toBe(true);
+    expect(afterReadPayload.unread_count).toBe(0);
+    await writableAgain.client.close();
+    await writableAgain.server.close();
+  });
+
   it("exposes append_to_note and conflict-safe update_note", async () => {
     const { client, server } = await connectServer();
     const created = await client.callTool({

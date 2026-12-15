@@ -1,4 +1,11 @@
 import { createId, createNote as createBaseNote, getNotePreview, noteMatchesSearch } from "@/lib/notes";
+import { getSessionHandoffContext } from "@/lib/handoff-service";
+import type { CheckHandoffsResult } from "@/lib/handoff-service";
+import { McpServiceError } from "@/lib/mcp-service-error";
+export { checkHandoffs, getHandoffThread, listHandoffs, postHandoff, updateHandoff } from "@/lib/handoff-service";
+export { McpServiceError } from "@/lib/mcp-service-error";
+export type { CheckHandoffsOptions, CheckHandoffsResult, HandoffInboxEntry, ListHandoffsOptions, PostHandoffInput, PostHandoffResult, UpdateHandoffInput } from "@/lib/handoff-service";
+import type { Handoff } from "@/lib/handoff-store";
 import { detectSecret } from "@/lib/secrets-guard";
 import { storeBytes } from "@/lib/storage";
 import { loadWorkspace, updateWorkspace } from "@/lib/workspace-store";
@@ -31,13 +38,6 @@ const MAX_QUERY_LENGTH = 500;
 const MAX_LIST_LIMIT = 100;
 const MAX_SEARCH_LIMIT = 50;
 const MAX_NOTE_CONTEXT_LENGTH = 4_000;
-
-export class McpServiceError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "McpServiceError";
-  }
-}
 
 export type McpOperationContext = {
   source: "oauth" | "bearer" | "stdio" | "file" | "environment";
@@ -445,6 +445,9 @@ export type AgentContextOptions = {
   topic?: string;
   maxChars?: number;
   bridgeEntries?: number;
+  agent?: string;
+  project?: string;
+  repo?: string;
 };
 
 export type AgentContextNote = {
@@ -466,6 +469,8 @@ export type AgentContextResult = {
   remaining_note_ids: string[];
   brain_version: string;
   updated_at: string;
+  handoffs_for_you?: CheckHandoffsResult;
+  open_handoffs?: Handoff[];
   hint?: string;
 };
 
@@ -486,16 +491,24 @@ function truncateText(value: string, maxChars: number): { text: string; truncate
 
 function bridgeEntriesFrom(note: Note | undefined, limit: number): string[] {
   if (!note) return [];
-  return note.content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
+  const lines = note.content.split(/\r?\n/);
+  const entriesHeading = lines.findIndex((line) => /^#{1,6}\s+entries\b/i.test(line.trim()));
+  let entryLines = entriesHeading >= 0 ? lines.slice(entriesHeading + 1) : lines;
+  const rulesHeading = entryLines.findIndex((line) => /^#{1,6}\s+(?:rules|instructions|guidelines)\b/i.test(line.trim()));
+  if (rulesHeading >= 0) entryLines = entryLines.slice(0, rulesHeading);
+
+  const starts = entryLines
+    .map((line, index) => /^\*\*20/.test(line.trim()) ? index : -1)
+    .filter((index) => index >= 0);
+  return starts
+    .map((start, index) => entryLines.slice(start, starts[index + 1] ?? entryLines.length).join("\n").trim())
     .filter(Boolean)
-    .slice(-limit)
-    .reverse();
+    .slice(0, limit);
 }
 
 export async function getAgentContext(options: AgentContextOptions = {}): Promise<AgentContextResult> {
   const workspace = await loadWorkspace();
+  const handoffContext = await getSessionHandoffContext(options);
   const maxChars = options.maxChars === undefined
     ? DEFAULT_AGENT_CONTEXT_CHARS
     : boundedInteger(options.maxChars, "Max characters", 100, 50_000);
@@ -521,6 +534,7 @@ export async function getAgentContext(options: AgentContextOptions = {}): Promis
       remaining_note_ids: [],
       brain_version: "empty",
       updated_at: new Date(0).toISOString(),
+      ...handoffContext,
       hint: "No agent brain notes yet. Create a pinned note titled \"Agent Brain: start here\" with tags agent-brain and index, then add profile/rules/projects/decisions notes tagged agent-brain.",
     };
   }
@@ -606,6 +620,7 @@ export async function getAgentContext(options: AgentContextOptions = {}): Promis
     remaining_note_ids: [...new Set(remaining_note_ids)],
     brain_version,
     updated_at,
+    ...handoffContext,
   };
 }
 

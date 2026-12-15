@@ -63,6 +63,7 @@ Docker keeps the runtime and volume layout the same across Linux, macOS, Windows
 Copy `.env.example` to `.env`.
 
 - `DATA_DIR`: local workspace and upload path. Defaults to `./data`.
+- `NOTES_HANDOFF_MAX_COUNT`: maximum handoff records stored in `DATA_DIR/handoffs.json`, including replies. Defaults to `5,000`; a full store refuses new records until older handoffs are archived.
 - `AUTH_USERNAME`, `AUTH_EMAIL`: optional values used for the first-run owner account or legacy password migration.
 - `AUTH_PASSWORD`: legacy bootstrap password. If `data/auth.json` does not exist, Notes migrates this value once into a salted password hash. New installs can create the owner account in the browser instead.
 - `AUTH_SECRET`: long random value used to sign session cookies. Required in production.

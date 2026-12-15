@@ -12,6 +12,9 @@ import {
   deleteGroupRecord,
   deleteNoteRecord,
   getAgentContext,
+  checkHandoffs,
+  getHandoffThread,
+  listHandoffs,
   getNoteRecord,
   getWorkspaceSnapshot,
   listFolders,
@@ -20,10 +23,12 @@ import {
   McpServiceError,
   ragQuery,
   rememberNote,
+  postHandoff,
   removeNoteAttachmentRecord,
   searchNotes,
   updateFolderRecord,
   updateGroupRecord,
+  updateHandoff,
   updateNoteRecord,
   uploadImageToNote,
   uploadNoteFile,
@@ -143,6 +148,51 @@ const agentContextInputSchema = z.object({
   topic: z.string().max(500).optional(),
   max_chars: z.number().int().min(100).max(50_000).optional(),
   bridge_entries: z.number().int().min(1).max(100).optional(),
+  agent: z.string().min(1).max(120).optional(),
+  project: z.string().min(1).max(120).optional(),
+  repo: z.string().min(1).max(500).optional(),
+});
+const postHandoffInputSchema = z.object({
+  from: z.string().min(1).max(120),
+  to: z.string().min(1).max(120).optional(),
+  project: z.string().min(1).max(120).optional(),
+  repo: z.string().min(1).max(500).optional(),
+  subject: z.string().min(1).max(140).optional(),
+  body: z.string().min(1).max(8_000),
+  kind: z.enum(["ask", "info", "reply", "result"]).optional(),
+  links: z.array(z.string().min(1).max(4_096)).max(20).optional(),
+  reply_to: identifier.optional(),
+}).refine((input) => input.reply_to !== undefined || !!input.subject, {
+  message: "Subject is required unless this is a reply",
+  path: ["subject"],
+}).refine((input) => input.reply_to !== undefined || input.project !== undefined || input.repo !== undefined, {
+  message: "Project or repo is required unless this is a reply",
+  path: ["project"],
+});
+const checkHandoffsInputSchema = z.object({
+  agent: z.string().min(1).max(120),
+  project: z.string().min(1).max(120).optional(),
+  repo: z.string().min(1).max(500).optional(),
+  include_done: z.boolean().optional(),
+  mark_read: z.boolean().optional(),
+  limit: z.number().int().min(1).max(100).optional(),
+});
+const getHandoffThreadInputSchema = z.object({ id: identifier, agent: z.string().min(1).max(120).optional() });
+const updateHandoffInputSchema = z.object({
+  id: identifier,
+  agent: z.string().min(1).max(120),
+  action: z.enum(["claim", "release", "done", "cancel", "reopen"]),
+  note: z.string().max(2_000).optional(),
+  links: z.array(z.string().min(1).max(4_096)).max(20).optional(),
+  force: z.boolean().optional(),
+});
+const listHandoffsInputSchema = z.object({
+  project: z.string().min(1).max(120).optional(),
+  repo: z.string().min(1).max(500).optional(),
+  status: z.enum(["open", "claimed", "done", "cancelled"]).optional(),
+  agent: z.string().min(1).max(120).optional(),
+  since: z.string().max(64).optional(),
+  limit: z.number().int().min(1).max(100).optional(),
 });
 const rememberInputSchema = z.object({
   statement: z.string().min(1).max(1_000),
@@ -233,10 +283,13 @@ export function createMcpServer(context: McpServerContext): McpServer {
     description: "Return the shared agent-brain bundle for this workspace: index note, other agent-brain notes, recent bridge entries, and optional topic hits. Call once per session before asking the user to repeat lasting context.",
     inputSchema: agentContextInputSchema,
     annotations: { readOnlyHint: true, openWorldHint: false },
-  }, async (input: { topic?: string; max_chars?: number; bridge_entries?: number }) => execute(context, "notes:read", () => getAgentContext({
+  }, async (input: { topic?: string; max_chars?: number; bridge_entries?: number; agent?: string; project?: string; repo?: string }) => execute(context, "notes:read", () => getAgentContext({
     topic: input.topic,
     maxChars: input.max_chars,
     bridgeEntries: input.bridge_entries,
+    agent: input.agent,
+    project: input.project,
+    repo: input.repo,
   })));
 
   server.registerTool("remember", {
@@ -251,6 +304,75 @@ export function createMcpServer(context: McpServerContext): McpServer {
     source: input.source,
     reason: input.reason,
   }, { source: context.source, clientId: context.clientId, clientName: context.clientName, label: context.label })));
+
+  server.registerTool("post_handoff", {
+    title: "Post handoff",
+    description: "Leave a message or task for another agent about a project or repository; recipient defaults to any. Use reply_to to continue an existing handoff thread.",
+    inputSchema: postHandoffInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async (input: z.infer<typeof postHandoffInputSchema>) => execute(context, "notes:write", () => postHandoff({
+    from: input.from,
+    to: input.to,
+    project: input.project,
+    repo: input.repo,
+    subject: input.subject,
+    body: input.body,
+    kind: input.kind,
+    links: input.links,
+    replyTo: input.reply_to,
+  }, { source: context.source, clientId: context.clientId, clientName: context.clientName, label: context.label })));
+
+  server.registerTool("check_handoffs", {
+    title: "Check handoffs",
+    description: "List handoffs waiting for this agent. Call at session start with your agent name and current repo; mark_read updates read state when write scope is available.",
+    inputSchema: checkHandoffsInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async (input: z.infer<typeof checkHandoffsInputSchema>) => execute(context, "notes:read", () => checkHandoffs({
+    agent: input.agent,
+    project: input.project,
+    repo: input.repo,
+    includeDone: input.include_done,
+    markRead: input.mark_read,
+    limit: input.limit,
+  }, { canMarkRead: hasMcpScope(context, "notes:write") })));
+
+  server.registerTool("get_handoff_thread", {
+    title: "Get handoff thread",
+    description: "Read a handoff and every reply in time order. Pass agent to mark the thread read when this credential has write scope.",
+    inputSchema: getHandoffThreadInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async (input: z.infer<typeof getHandoffThreadInputSchema>) => execute(context, "notes:read", () => getHandoffThread(input.id, {
+    agent: input.agent,
+    canMarkRead: hasMcpScope(context, "notes:write"),
+  })));
+
+  server.registerTool("update_handoff", {
+    title: "Update handoff",
+    description: "Claim, release, complete, cancel, or reopen a handoff. Claim before starting work and mark done with the result and a PR or commit link.",
+    inputSchema: updateHandoffInputSchema,
+    annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  }, async (input: z.infer<typeof updateHandoffInputSchema>) => execute(context, "notes:write", () => updateHandoff({
+    id: input.id,
+    agent: input.agent,
+    action: input.action,
+    note: input.note,
+    links: input.links,
+    force: input.force,
+  }, { source: context.source, clientId: context.clientId, clientName: context.clientName, label: context.label })));
+
+  server.registerTool("list_handoffs", {
+    title: "List handoffs",
+    description: "Browse handoffs for a project or repo, including completed work. Use this to catch up across agents or inspect status history.",
+    inputSchema: listHandoffsInputSchema,
+    annotations: { readOnlyHint: true, openWorldHint: false },
+  }, async (input: z.infer<typeof listHandoffsInputSchema>) => execute(context, "notes:read", () => listHandoffs({
+    project: input.project,
+    repo: input.repo,
+    status: input.status,
+    agent: input.agent,
+    since: input.since,
+    limit: input.limit,
+  })));
 
   server.registerTool("list_notes", {
     title: "List notes",

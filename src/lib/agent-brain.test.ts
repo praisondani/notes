@@ -89,4 +89,31 @@ describe("get_agent_context", () => {
     expect(before.topic_hits.some((hit) => hit.noteId === project.id)).toBe(true);
     expect(after.updated_at).toBe(afterUpdate.updatedAt);
   });
+
+  it("returns whole newest-first bridge entries and excludes the rules section", async () => {
+    await createNoteRecord({
+      title: "Agent bridge",
+      content: [
+        "## Rules",
+        "- Add new entries at the top, newest first.",
+        "- Never paste secrets.",
+        "## Entries",
+        "**2026-12-14 10:00 AM CT, Codex**",
+        "Newest entry body with its full detail.",
+        "More detail stays in the same entry.",
+        "**2026-12-13 9:00 AM CT, Grok Bot**",
+        "Older entry body.",
+      ].join("\n"),
+      tags: ["agent-bridge"],
+    });
+
+    const context = await getAgentContext({ bridgeEntries: 2 });
+
+    expect(context.bridge_entries).toHaveLength(2);
+    expect(context.bridge_entries[0]).toContain("Newest entry body with its full detail.");
+    expect(context.bridge_entries[0]).toContain("More detail stays in the same entry.");
+    expect(context.bridge_entries[1]).toContain("Older entry body.");
+    expect(context.bridge_entries.join("\n")).not.toContain("Add new entries");
+    expect(context.bridge_entries.join("\n")).not.toContain("Never paste secrets");
+  });
 });

@@ -21,6 +21,7 @@ services:
       SSL_CERT_DIR: /etc/ssl/certs/empty-app-trust
       DATA_DIR: /app/data
       PORT: 3000
+      MCP_OAUTH_ACCESS_TOKEN_TTL_DAYS: ${MCP_OAUTH_ACCESS_TOKEN_TTL_DAYS:-30}
     ports:
       - "127.0.0.1:${NOTES_PORT:-3000}:3000"
     tmpfs:

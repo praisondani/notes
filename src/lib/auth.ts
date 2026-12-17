@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { cookies } from "next/headers";
+import { authSecret } from "@/lib/auth-secret";
 import { createAuthState, loadAuthState, normalizeEmail, normalizeUsername, publicUser, saveAuthState, validateCredentials, verifyPassword, type AuthState, type AuthUser, type CredentialInput } from "@/lib/auth-store";
 
 const SESSION_COOKIE = "notes_session";
@@ -12,13 +13,6 @@ export type AuthStatus = {
   authenticated: boolean;
   user?: AuthUser;
 };
-
-function authSecret(): string {
-  const configured = process.env.AUTH_SECRET?.trim();
-  if (configured && configured !== "replace-with-a-long-random-string") return configured;
-  if (process.env.NODE_ENV === "production") throw new Error("AUTH_SECRET must be configured with a long random value");
-  return "notes-development-secret";
-}
 
 function signSession(payload: string): string {
   return createHmac("sha256", authSecret()).update(payload).digest("hex");

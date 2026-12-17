@@ -25,6 +25,7 @@ beforeEach(async () => {
   dataDirectory = await mkdtemp(path.join(os.tmpdir(), "notes-mcp-oauth-"));
   process.env.DATA_DIR = dataDirectory;
   process.env.APP_URL = "http://localhost:3000";
+  delete process.env.MCP_OAUTH_ACCESS_TOKEN_TTL_DAYS;
   delete process.env.MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS;
   delete process.env.MCP_OAUTH_REFRESH_TOKEN_TTL_DAYS;
 });
@@ -111,7 +112,7 @@ describe("MCP OAuth authorization code flow", () => {
     expect(accessContext?.scopes).toEqual(["notes:read", "notes:write"]);
   });
 
-  it("rotates refresh tokens and rejects the previous refresh token", async () => {
+  it("recovers a rotated refresh token on retry until its successor is used", async () => {
     const registration = await registerOAuthClient({
       clientName: "Cursor",
       redirectUris: ["https://cursor.example/callback"],
@@ -140,6 +141,17 @@ describe("MCP OAuth authorization code flow", () => {
       resource,
     });
     expect(rotated.refreshToken).not.toBe(initial.refreshToken);
+    const retry = await exchangeRefreshToken({
+      clientId: registration.client.clientId,
+      refreshToken: initial.refreshToken,
+      resource,
+    });
+    expect(retry.refreshToken).toBe(rotated.refreshToken);
+    await exchangeRefreshToken({
+      clientId: registration.client.clientId,
+      refreshToken: rotated.refreshToken,
+      resource,
+    });
     await expect(exchangeRefreshToken({
       clientId: registration.client.clientId,
       refreshToken: initial.refreshToken,

@@ -73,6 +73,8 @@ Copy `.env.example` to `.env`.
 - `MCP_ALLOWED_HOSTS`: exact `Host` values accepted by the MCP endpoint. Set this to the public hostname and port used by your reverse proxy; HTTP MCP fails closed if this and `APP_URL` are both missing.
 - `MCP_ALLOWED_ORIGINS`: exact browser origins allowed to call MCP. Leave empty for native agent clients without browser CORS.
 - `MCP_RATE_LIMIT_PER_MINUTE`: per-token in-memory request limit. Keep a reverse-proxy limit in front of public deployments.
+- `MCP_OAUTH_ACCESS_TOKEN_TTL_DAYS`: OAuth access token lifetime in days. Defaults to 30. This takes precedence over the older `MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS` setting.
+- `MCP_OAUTH_REFRESH_TOKEN_TTL_DAYS`: sliding refresh token lifetime in days. Defaults to 180.
 - `S3_ENDPOINT`: any S3-compatible endpoint. For Cloudflare R2, use `https://<ACCOUNT_ID>.r2.cloudflarestorage.com`.
 - `S3_REGION`: use `auto` for R2.
 - `S3_BUCKET`, `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`: object storage credentials.
@@ -83,6 +85,8 @@ Without S3 values, attachments are stored under `DATA_DIR/uploads`. This makes l
 ## MCP server
 
 Notes exposes a standard MCP Streamable HTTP endpoint at `/api/mcp`. It supports OAuth 2.1-style authorization-code flow with S256 PKCE, dynamic client registration, protected-resource discovery, refresh-token rotation, and browser consent. OAuth access tokens are bound to the MCP resource and are never accepted in URLs or query parameters. The existing bearer-token flow remains available for scripts and older clients.
+
+New access tokens last 30 days by default. Clients can renew them using their refresh token without opening the browser. A rotated refresh token can recover the same successor for 60 seconds if a response is lost or requests overlap. Revoking a client still invalidates its tokens immediately. Longer access lifetimes increase the exposure window if a token leaks. Set a shorter lifetime if your clients reliably refresh.
 
 ### Connect Codex or Cursor with browser sign-in
 

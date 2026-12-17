@@ -6,10 +6,10 @@ export async function POST(request: Request): Promise<Response> {
   if (!rate.allowed) return oauthRateLimitResponse(rate.retryAfter);
   try {
     const form = await formBody(request);
-    await authenticateOAuthClient(request, form);
+    const client = await authenticateOAuthClient(request, form);
     const token = form.get("token")?.trim() ?? "";
     if (!token) throw new OAuthProtocolError("invalid_request", "token is required.");
-    await revokeOAuthToken(token);
+    await revokeOAuthToken(token, client.clientId);
     return oauthSuccessResponse({}, 200);
   } catch (error) {
     return oauthErrorResponse(error);

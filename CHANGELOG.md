@@ -2,6 +2,17 @@
 
 All notable changes are documented here.
 
+## [0.6.14] - 2026-12-16
+
+### Fixed
+
+- MCP OAuth access tokens now last 30 days by default, reducing browser sign-ins for clients that miss refreshes.
+- A rotated refresh token can recover its successor for 60 seconds after a lost or overlapping response.
+
+### Security
+
+- Update Vite and `semver` to address reported vulnerabilities.
+
 ## [0.6.8] - 2026-11-24
 
 ### Added

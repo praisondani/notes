@@ -1,13 +1,16 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
-import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import path from "node:path";
+import { authSecret } from "@/lib/auth-secret";
 import { DEFAULT_MCP_SCOPES, MCP_SCOPES, normalizeMcpScopes, uniqueMcpScopes, type McpScope } from "@/lib/mcp-scopes";
 
 const STORE_VERSION = 1;
 const AUTHORIZATION_CODE_TTL_MS = 5 * 60 * 1_000;
 const AUTHORIZATION_REQUEST_TTL_MS = 10 * 60 * 1_000;
-const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 60 * 60;
+const SECONDS_PER_DAY = 24 * 60 * 60;
+const DEFAULT_ACCESS_TOKEN_TTL_SECONDS = 30 * SECONDS_PER_DAY;
 const DEFAULT_REFRESH_TOKEN_TTL_DAYS = 180;
+const REFRESH_RETRY_WINDOW_MS = 60 * 1_000;
 const MAX_REDIRECT_URIS = 10;
 
 function readPositiveInt(value: string | undefined, fallback: number): number {
@@ -16,6 +19,8 @@ function readPositiveInt(value: string | undefined, fallback: number): number {
 }
 
 export function accessTokenTtlSeconds(): number {
+  const days = process.env.MCP_OAUTH_ACCESS_TOKEN_TTL_DAYS?.trim();
+  if (days) return readPositiveInt(days, DEFAULT_ACCESS_TOKEN_TTL_SECONDS / SECONDS_PER_DAY) * SECONDS_PER_DAY;
   return readPositiveInt(process.env.MCP_OAUTH_ACCESS_TOKEN_TTL_SECONDS, DEFAULT_ACCESS_TOKEN_TTL_SECONDS);
 }
 
@@ -64,6 +69,7 @@ type StoredAccessToken = {
   userId: string;
   scopes: McpScope[];
   resource: string;
+  familyId?: string;
   createdAt: string;
   expiresAt: number;
   revokedAt?: string | null;
@@ -81,6 +87,7 @@ type StoredRefreshToken = {
   createdAt: string;
   expiresAt: number;
   revokedAt?: string | null;
+  rotation?: { nonce: string; retryUntil: number };
 };
 
 type StoredAuthorizationRequest = {
@@ -246,6 +253,9 @@ async function readStore(): Promise<OAuthStore> {
 async function readStoreForMutation(): Promise<OAuthStore> {
   const store = await readStore();
   healRefreshTokenScopes(store);
+  for (const token of store.refreshTokens) {
+    if (token.rotation && token.rotation.retryUntil <= Date.now()) delete token.rotation;
+  }
   return store;
 }
 
@@ -283,6 +293,16 @@ function randomValue(prefix: string): string {
 
 function hashValue(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function rotatedRefreshToken(previous: string, nonce: string): string {
+  const value = createHmac("sha256", authSecret())
+    .update("notes-oauth-refresh-v1\0")
+    .update(previous, "utf8")
+    .update("\0")
+    .update(nonce, "utf8")
+    .digest("base64url");
+  return `cnd_oauth_refresh_${value}`;
 }
 
 function hashesMatch(left: string, right: string): boolean {
@@ -625,21 +645,18 @@ export async function approveAuthorizationRequest(
   });
 }
 
-function issueTokenSet(
+function issueAccessToken(
   store: OAuthStore,
   clientId: string,
   userId: string,
   scopes: McpScope[],
   resource: string,
-  familyId = randomValue("notes_family_"),
-): OAuthTokenSet {
+  familyId: string,
+): { accessToken: string; expiresIn: number } {
   const accessToken = randomValue("cnd_oauth_");
-  const refreshToken = randomValue("cnd_oauth_refresh_");
   const createdAt = nowIso();
   const accessTokenId = randomValue("notes_access_");
-  const refreshTokenId = randomValue("notes_refresh_");
   const accessTtlSeconds = accessTokenTtlSeconds();
-  const refreshTtl = refreshTokenTtlMs();
   store.accessTokens.push({
     tokenId: accessTokenId,
     tokenHash: hashValue(accessToken),
@@ -648,12 +665,28 @@ function issueTokenSet(
     userId,
     scopes: [...scopes],
     resource,
+    familyId,
     createdAt,
     expiresAt: Math.floor(Date.now() / 1_000) + accessTtlSeconds,
     revokedAt: null,
   });
+  return { accessToken, expiresIn: accessTtlSeconds };
+}
+
+function issueTokenSet(
+  store: OAuthStore,
+  clientId: string,
+  userId: string,
+  scopes: McpScope[],
+  resource: string,
+  familyId = randomValue("notes_family_"),
+  refreshToken = randomValue("cnd_oauth_refresh_"),
+): OAuthTokenSet {
+  const access = issueAccessToken(store, clientId, userId, scopes, resource, familyId);
+  const createdAt = nowIso();
+  const refreshTtl = refreshTokenTtlMs();
   store.refreshTokens.push({
-    tokenId: refreshTokenId,
+    tokenId: randomValue("notes_refresh_"),
     tokenHash: hashValue(refreshToken),
     tokenPrefix: refreshToken.slice(0, 20),
     clientId,
@@ -666,9 +699,9 @@ function issueTokenSet(
     revokedAt: null,
   });
   console.info(
-    `[mcp-oauth] issued tokens client=${clientId} scopes=${scopes.join(" ")} access_ttl_s=${accessTtlSeconds} refresh_expires_at=${new Date(Date.now() + refreshTtl).toISOString()}`,
+    `[mcp-oauth] issued tokens client=${clientId} scopes=${scopes.join(" ")} access_ttl_s=${access.expiresIn} refresh_expires_at=${new Date(Date.now() + refreshTtl).toISOString()}`,
   );
-  return { accessToken, refreshToken, tokenType: "Bearer", expiresIn: accessTtlSeconds, scope: [...scopes] };
+  return { ...access, refreshToken, tokenType: "Bearer", scope: [...scopes] };
 }
 
 function verifyClientForToken(client: StoredOAuthClient, clientSecret: string | undefined): void {
@@ -703,13 +736,34 @@ export async function exchangeRefreshToken(input: { clientId: string; clientSecr
     const tokenHash = hashValue(input.refreshToken);
     const index = store.refreshTokens.findIndex((candidate) => hashesMatch(candidate.tokenHash, tokenHash));
     const current = index >= 0 ? store.refreshTokens[index] : undefined;
-    if (!current || current.clientId !== client.clientId || current.revokedAt || current.expiresAt <= Date.now() || current.resource !== resource) {
+    if (!current || current.clientId !== client.clientId || current.resource !== resource) {
       throw new OAuthProtocolError("invalid_grant", "Invalid refresh token");
     }
+    if (current.revokedAt) {
+      const rotation = current.rotation;
+      if (!rotation || rotation.retryUntil <= Date.now()) throw new OAuthProtocolError("invalid_grant", "Invalid refresh token");
+      const refreshToken = rotatedRefreshToken(input.refreshToken, rotation.nonce);
+      const successorHash = hashValue(refreshToken);
+      const successor = store.refreshTokens.find((candidate) => hashesMatch(candidate.tokenHash, successorHash));
+      if (!successor || successor.revokedAt || successor.expiresAt <= Date.now() || successor.familyId !== current.familyId
+        || successor.clientId !== client.clientId || successor.resource !== resource) {
+        throw new OAuthProtocolError("invalid_grant", "Invalid refresh token");
+      }
+      const scopes = resolveRefreshScopes(successor, input.scopes);
+      if (uniqueMcpScopes(scopes).join(" ") !== uniqueMcpScopes(successor.scopes).join(" ")) {
+        throw new OAuthProtocolError("invalid_grant", "Invalid refresh token");
+      }
+      // A lost response or concurrent request can recover the same successor briefly.
+      const access = issueAccessToken(store, client.clientId, successor.userId, scopes, resource, successor.familyId);
+      return { ...access, refreshToken, tokenType: "Bearer", scope: [...scopes] };
+    }
+    if (current.expiresAt <= Date.now()) throw new OAuthProtocolError("invalid_grant", "Invalid refresh token");
     const scopes = resolveRefreshScopes(current, input.scopes);
+    const nonce = randomBytes(32).toString("base64url");
+    const refreshToken = rotatedRefreshToken(input.refreshToken, nonce);
     current.revokedAt = nowIso();
-    // Sliding renewal: new refresh token inherits the family and gets a fresh TTL.
-    return issueTokenSet(store, current.clientId, current.userId, scopes, current.resource, current.familyId);
+    current.rotation = { nonce, retryUntil: Date.now() + REFRESH_RETRY_WINDOW_MS };
+    return issueTokenSet(store, current.clientId, current.userId, scopes, current.resource, current.familyId, refreshToken);
   });
 }
 
@@ -732,15 +786,26 @@ export async function verifyOAuthAccessToken(token: string, resource: string): P
   };
 }
 
-export async function revokeOAuthToken(token: string): Promise<void> {
+export async function revokeOAuthToken(token: string, clientId: string): Promise<void> {
   await withMutation((store) => {
     const tokenHash = hashValue(token);
     const timestamp = nowIso();
     for (const accessToken of store.accessTokens) {
-      if (hashesMatch(accessToken.tokenHash, tokenHash)) accessToken.revokedAt = timestamp;
+      if (accessToken.clientId === clientId && hashesMatch(accessToken.tokenHash, tokenHash)) accessToken.revokedAt = timestamp;
     }
-    for (const refreshToken of store.refreshTokens) {
-      if (hashesMatch(refreshToken.tokenHash, tokenHash)) refreshToken.revokedAt = timestamp;
+    const refresh = store.refreshTokens.find((candidate) => candidate.clientId === clientId && hashesMatch(candidate.tokenHash, tokenHash));
+    if (!refresh) return;
+    const family = store.refreshTokens.filter((candidate) => candidate.clientId === clientId && candidate.familyId === refresh.familyId);
+    const legacyIssuances = new Set(family.map((candidate) => candidate.createdAt));
+    for (const accessToken of store.accessTokens) {
+      if (accessToken.clientId === clientId && accessToken.userId === refresh.userId && accessToken.resource === refresh.resource
+        && (accessToken.familyId === refresh.familyId || (!accessToken.familyId && legacyIssuances.has(accessToken.createdAt)))) {
+        accessToken.revokedAt = timestamp;
+      }
+    }
+    for (const refreshToken of family) {
+      refreshToken.revokedAt = timestamp;
+      delete refreshToken.rotation;
     }
   });
 }
@@ -781,7 +846,12 @@ export async function revokeOAuthClient(clientId: string): Promise<boolean> {
     const timestamp = nowIso();
     client.revokedAt = timestamp;
     for (const token of store.accessTokens) if (token.clientId === clientId) token.revokedAt = timestamp;
-    for (const token of store.refreshTokens) if (token.clientId === clientId) token.revokedAt = timestamp;
+    for (const token of store.refreshTokens) {
+      if (token.clientId === clientId) {
+        token.revokedAt = timestamp;
+        delete token.rotation;
+      }
+    }
     store.authorizationRequests = store.authorizationRequests.filter((request) => request.clientId !== clientId);
     return true;
   });

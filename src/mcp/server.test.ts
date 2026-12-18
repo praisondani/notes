@@ -96,9 +96,51 @@ describe("MCP server", () => {
 
     expect(instructions).toContain("get_agent_context");
     expect(instructions).toContain("remember");
+    expect(instructions).toContain("check_handoffs");
+    expect(instructions).toContain("post_handoff");
     expect(instructions.length).toBeGreaterThan(100);
     expect(instructions.length).toBeLessThanOrEqual(1_000);
     expect(serverInfo?.version).toBe(packageVersion);
+
+    await client.close();
+    await server.close();
+  });
+
+  it("exposes handoff tools and keeps check_handoffs readable without write", async () => {
+    const { client, server } = await connectServer(true);
+    const tools = await client.listTools();
+    const names = tools.tools.map((tool) => tool.name);
+    expect(names).toEqual(expect.arrayContaining([
+      "post_handoff",
+      "check_handoffs",
+      "get_handoff_thread",
+      "update_handoff",
+      "list_handoffs",
+    ]));
+
+    const listed = await client.callTool({
+      name: "check_handoffs",
+      arguments: { agent: "cursor", mark_read: true },
+    });
+    expect(listed.isError).not.toBe(true);
+    const payload = JSON.parse(String(listed.content[0]?.type === "text" ? listed.content[0].text : "{}")) as {
+      read_state_updated?: boolean;
+      warning?: string;
+    };
+    expect(payload.read_state_updated).toBe(false);
+    expect(payload.warning).toMatch(/notes:write/i);
+
+    const denied = await client.callTool({
+      name: "post_handoff",
+      arguments: {
+        from: "cursor",
+        project: "notes",
+        subject: "Should fail",
+        body: "Read-only credentials cannot post.",
+      },
+    });
+    expect(denied.isError).toBe(true);
+    expect(JSON.stringify(denied)).toContain("notes:write");
 
     await client.close();
     await server.close();

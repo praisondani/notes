@@ -89,4 +89,45 @@ describe("get_agent_context", () => {
     expect(before.topic_hits.some((hit) => hit.noteId === project.id)).toBe(true);
     expect(after.updated_at).toBe(afterUpdate.updatedAt);
   });
+
+  it("returns whole bridge entries newest-first and excludes the rules section", async () => {
+    await createNoteRecord({
+      title: "Agent Brain: start here",
+      content: "Index",
+      tags: ["agent-brain", "index"],
+      pinned: true,
+    });
+    await createNoteRecord({
+      title: "Agent bridge",
+      content: [
+        "Shared handoff board.",
+        "",
+        "## Rules",
+        "- Add new entries at the top, newest first.",
+        "- No secrets.",
+        "",
+        "## Entries",
+        "",
+        "**2026-11-23 3:40 PM CT, Grok Bot**",
+        "Newest entry with two lines.",
+        "Second line of newest entry.",
+        "",
+        "**2026-11-23 3:04 PM CT, Grok Bot**",
+        "Older whole entry stays intact.",
+        "",
+        "**2026-11-23 1:13 PM CT, Grok Bot**",
+        "Oldest entry.",
+      ].join("\n"),
+      tags: ["agent-bridge"],
+    });
+
+    const context = await getAgentContext({ bridgeEntries: 2 });
+    expect(context.bridge_entries).toHaveLength(2);
+    expect(context.bridge_entries[0]).toContain("**2026-11-23 3:40 PM CT, Grok Bot**");
+    expect(context.bridge_entries[0]).toContain("Second line of newest entry.");
+    expect(context.bridge_entries[1]).toContain("**2026-11-23 3:04 PM CT, Grok Bot**");
+    expect(context.bridge_entries[1]).toContain("Older whole entry stays intact.");
+    expect(context.bridge_entries.join("\n")).not.toMatch(/Add new entries at the top/);
+    expect(context.bridge_entries[0]).not.toContain("Oldest entry.");
+  });
 });

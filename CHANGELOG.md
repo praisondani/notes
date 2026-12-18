@@ -2,6 +2,17 @@
 
 All notable changes are documented here.
 
+## [0.6.12] - 2026-12-18
+
+### Added
+
+- Structured agent handoffs in `handoffs.json` with MCP tools `post_handoff`, `check_handoffs`, `get_handoff_thread`, `update_handoff`, and `list_handoffs`.
+- Optional `agent` / `project` / `repo` inputs on `get_agent_context` that include open handoffs or a per-agent inbox without marking items read.
+
+### Fixed
+
+- `bridge_entries` now returns whole newest-first bridge note entries (split on `**20…` headers) and excludes the rules section.
+
 ## [0.6.8] - 2026-11-24
 
 ### Added

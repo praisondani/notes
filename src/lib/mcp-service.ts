@@ -1,7 +1,11 @@
 import { createId, createNote as createBaseNote, getNotePreview, noteMatchesSearch } from "@/lib/notes";
+import { McpServiceError } from "@/lib/mcp-errors";
 import { detectSecret } from "@/lib/secrets-guard";
 import { storeBytes } from "@/lib/storage";
 import { loadWorkspace, updateWorkspace } from "@/lib/workspace-store";
+import { checkHandoffs, openHandoffsForContext } from "@/lib/handoffs";
+import type { CheckHandoffsResult } from "@/lib/handoffs";
+import type { Handoff } from "@/lib/handoff-types";
 import type {
   Attachment,
   AttachmentKind,
@@ -13,6 +17,8 @@ import type {
   NoteFilter,
   Workspace,
 } from "@/lib/types";
+
+export { McpServiceError } from "@/lib/mcp-errors";
 
 const MAX_TITLE_LENGTH = 200;
 const MAX_CONTENT_LENGTH = 100_000;
@@ -31,13 +37,6 @@ const MAX_QUERY_LENGTH = 500;
 const MAX_LIST_LIMIT = 100;
 const MAX_SEARCH_LIMIT = 50;
 const MAX_NOTE_CONTEXT_LENGTH = 4_000;
-
-export class McpServiceError extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "McpServiceError";
-  }
-}
 
 export type McpOperationContext = {
   source: "oauth" | "bearer" | "stdio" | "file" | "environment";
@@ -445,6 +444,9 @@ export type AgentContextOptions = {
   topic?: string;
   maxChars?: number;
   bridgeEntries?: number;
+  agent?: string;
+  project?: string;
+  repo?: string;
 };
 
 export type AgentContextNote = {
@@ -467,6 +469,8 @@ export type AgentContextResult = {
   brain_version: string;
   updated_at: string;
   hint?: string;
+  handoffs_for_you?: CheckHandoffsResult;
+  open_handoffs?: Handoff[];
 };
 
 function noteHasTag(note: Note, tag: string): boolean {
@@ -486,12 +490,32 @@ function truncateText(value: string, maxChars: number): { text: string; truncate
 
 function bridgeEntriesFrom(note: Note | undefined, limit: number): string[] {
   if (!note) return [];
-  return note.content
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .slice(-limit)
-    .reverse();
+  const content = note.content.replace(/\r\n/g, "\n");
+  const entriesHeading = content.match(/##\s*Entries\b[^\n]*\n([\s\S]*)$/i);
+  let body = entriesHeading?.[1] ?? content;
+  if (!entriesHeading) {
+    body = body.replace(/##\s*Rules\b[\s\S]*?(?=\n##\s|\s*$)/i, "\n");
+  }
+  const entries = body
+    .split(/(?=^\*\*20)/m)
+    .map((entry) => entry.trim())
+    .filter((entry) => /^\*\*20/.test(entry));
+  return entries.slice(0, limit);
+}
+
+async function handoffBundle(options: AgentContextOptions): Promise<Pick<AgentContextResult, "handoffs_for_you" | "open_handoffs">> {
+  if (options.agent?.trim()) {
+    return {
+      handoffs_for_you: await checkHandoffs({
+        agent: options.agent,
+        project: options.project,
+        repo: options.repo,
+        mark_read: false,
+        limit: 10,
+      }),
+    };
+  }
+  return { open_handoffs: await openHandoffsForContext(10) };
 }
 
 export async function getAgentContext(options: AgentContextOptions = {}): Promise<AgentContextResult> {
@@ -503,6 +527,7 @@ export async function getAgentContext(options: AgentContextOptions = {}): Promis
     ? DEFAULT_BRIDGE_ENTRIES
     : boundedInteger(options.bridgeEntries, "Bridge entries", 1, 100);
   const topic = normalizeQuery(options.topic ?? "");
+  const handoffs = await handoffBundle(options);
 
   const brainNotes = workspace.notes
     .filter((note) => !note.archived && noteHasTag(note, AGENT_BRAIN_TAG))
@@ -522,6 +547,7 @@ export async function getAgentContext(options: AgentContextOptions = {}): Promis
       brain_version: "empty",
       updated_at: new Date(0).toISOString(),
       hint: "No agent brain notes yet. Create a pinned note titled \"Agent Brain: start here\" with tags agent-brain and index, then add profile/rules/projects/decisions notes tagged agent-brain.",
+      ...handoffs,
     };
   }
 
@@ -606,6 +632,7 @@ export async function getAgentContext(options: AgentContextOptions = {}): Promis
     remaining_note_ids: [...new Set(remaining_note_ids)],
     brain_version,
     updated_at,
+    ...handoffs,
   };
 }
 
